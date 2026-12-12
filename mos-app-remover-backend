@@ -1,0 +1,184 @@
+#!/usr/bin/python3 -I
+"""Привилегированный помощник. Протокол JSONL, подтверждение через stdin."""
+import fnmatch
+from contextlib import contextmanager, nullcontext
+import json
+import logging
+import os
+import re
+import select
+import sys
+import tempfile
+
+BLOCKED = ('glibc*', 'mos-desktop*', 'rosa-desktop*', 'systemd*', 'rpm*',
+           'dnf*', 'libdnf*', 'epm*', 'bash*', 'python3*', 'kernel*', 'polkit*',
+           'filesystem', 'basesystem', 'setup', 'coreutils*', 'util-linux*',
+           'dracut*', 'grub*', 'shim*', 'pam*', 'libpam*', 'sudo',
+           'dbus*', 'NetworkManager*', 'networkmanager*', 'plasma*',
+           'sddm*', 'lightdm*', 'gdm*', 'xorg*', 'wayland*', 'libqt5*',
+           'dno-remove-programms')
+BLOCK_MESSAGE = 'Ошибка: Удаление этого системного компонента заблокировано для безопасности системы.'
+
+
+def protected(name):
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in BLOCKED)
+
+
+def validate_name(name):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9+_.-]{0,199}', name):
+        raise ValueError('Недопустимое имя пакета.')
+    if protected(name):
+        raise ValueError(BLOCK_MESSAGE)
+
+
+def validate_targets(names):
+    if not names or len(names) > 50 or len(names) != len(set(names)):
+        raise ValueError('Выберите от 1 до 50 различных пакетов.')
+    for name in names:
+        validate_name(name)
+
+
+def check_plan(targets, removed, installed):
+    targets = {targets} if isinstance(targets, str) else set(targets)
+    if installed:
+        raise ValueError('Операция неожиданно требует установки пакетов. Удаление отменено.')
+    if not removed or not targets.issubset({p.name for p in removed}):
+        raise ValueError('Один из выбранных пакетов не найден в списке удаления.')
+    if any(protected(p.name) for p in removed):
+        raise ValueError(BLOCK_MESSAGE)
+
+
+@contextmanager
+def held_dnf_lock(lock_module, persistdir):
+    # DNF создаёт новый ProcessLock внутри do_transaction. Разные экземпляры
+    # имеют отдельные счётчики и преждевременно удаляют общий pid-файл.
+    # Однопоточный помощник использует один экземпляр при обоих входах.
+    factory = lock_module.build_rpmdb_lock
+    lock = factory(persistdir, True)
+    def reuse(directory, exit_on_lock):
+        if directory != persistdir:
+            raise ValueError('Путь блокировки DNF неожиданно изменился.')
+        return lock
+    lock_module.build_rpmdb_lock = reuse
+    try:
+        with lock:
+            yield
+    finally:
+        lock_module.build_rpmdb_lock = factory
+
+
+def database_cookie(rpm):
+    ts = rpm.TransactionSet()
+    try:
+        if ts.openDB() != 0:
+            raise ValueError('Не удалось открыть базу RPM.')
+        cookie = ts.dbCookie()
+        if not cookie:
+            raise ValueError('Не удалось проверить состояние базы RPM.')
+        return cookie
+    finally:
+        ts.closeDB()
+
+
+def execute(names, emit, preview=False):
+    names = [names] if isinstance(names, str) else list(names)
+    validate_targets(names)
+    targets = set(names)
+    import dnf
+    import dnf.lock
+    import rpm
+    import hawkey
+    # Не загружаем плагины, пользовательские конфигурации или репозитории.
+    with (tempfile.TemporaryDirectory() if preview else nullcontext()) as cache, dnf.Base() as base:
+        base.conf.read('/etc/dnf/dnf.conf')
+        if preview:
+            base.conf.cachedir = cache
+            base.conf.logdir = cache
+        base.conf.plugins = False
+        base.conf.clean_requirements_on_remove = True
+        base.conf.protect_running_kernel = True
+        base.conf.exit_on_lock = True
+        base.conf.debuglevel = 0
+        base.conf.errorlevel = 0
+        if base.conf.installroot != '/':
+            raise ValueError('Нестандартный корень установки не поддерживается.')
+        if base.conf.tsflags:
+            raise ValueError('Нестандартные флаги транзакции не поддерживаются.')
+        # Блокировка DNF удерживается от расчёта до завершения операции.
+        with (nullcontext() if preview else held_dnf_lock(dnf.lock, base.conf.persistdir)):
+            cookie = database_cookie(rpm)
+            base.fill_sack(load_system_repo=True, load_available_repos=False)
+            for name in names:
+                base.remove(name, forms=[hawkey.FORM_NAME])
+            base.resolve(allow_erasing=True)
+            removed = list(base.transaction.remove_set)
+            check_plan(targets, removed, list(base.transaction.install_set))
+            # Защита владельцев ключевых исполняемых файлов независимо от имени RPM.
+            critical = set()
+            ts = rpm.TransactionSet()
+            for path in ('/usr/bin/python3', '/usr/bin/rpm', '/usr/bin/dnf',
+                         '/usr/bin/pkexec', '/usr/bin/bash', '/usr/lib/systemd/systemd'):
+                for header in ts.dbMatch('basenames', path):
+                    critical.add(header['name'])
+            if critical.intersection(p.name for p in removed):
+                raise ValueError(BLOCK_MESSAGE)
+            emit({'type': 'plan', 'targets': sorted(targets),
+                  'packages': sorted(str(p) for p in removed),
+                  'primary': sorted(str(p) for p in removed if p.name in targets),
+                  'dependencies': sum(p.name not in targets for p in removed)})
+            if preview:
+                return
+            # Закрытие GUI, неверный ответ или тайм-аут никогда не подтверждают удаление.
+            ready, _, _ = select.select([sys.stdin], [], [], 300)
+            if not ready or sys.stdin.buffer.read1(32) != b'CONFIRM\n':
+                emit({'type': 'cancelled', 'message': 'Удаление отменено.'})
+                return
+            if database_cookie(rpm) != cookie:
+                raise ValueError('Список установленных пакетов изменился. Повторите операцию.')
+            emit({'type': 'running', 'message': 'Идет удаление, пожалуйста, подождите...'})
+            # Исполняется тот же объект транзакции, который показан пользователю.
+            base.do_transaction()
+            emit({'type': 'done', 'message': 'Удаление завершено. Личные файлы сохранены.'})
+
+
+def main():
+    output = os.fdopen(os.dup(1), 'w', encoding='utf-8', buffering=1)
+    def emit(value):
+        output.write(json.dumps(value, ensure_ascii=False) + '\n')
+        output.flush()
+    # Вывод библиотек и RPM-скриптлетов не должен нарушать протокол или язык GUI.
+    with open(os.devnull, 'w') as quiet:
+        os.dup2(quiet.fileno(), 1)
+        os.dup2(quiet.fileno(), 2)
+    logging.disable(logging.CRITICAL)
+    try:
+        args = sys.argv[1:]
+        preview = args[:1] == ['--preview']
+        if preview:
+            args = args[1:]
+        batch = args[:1] == ['--batch']
+        if batch:
+            args = args[1:]
+        if len(args) not in ((1,) if preview else (1, 2)):
+            raise ValueError('Использование: mos-app-remover-backend имя_пакета')
+        # Последний аргумент в режиме удаления — только подпись для окна polkit.
+        # Список целей задаётся точными именами RPM, разделёнными запятыми.
+        names = args[0].split(',') if batch else [args[0]]
+        validate_targets(names)
+        if not preview and os.geteuid() != 0:
+            raise ValueError('Для удаления программы требуются права администратора.')
+        os.chdir('/')
+        os.umask(0o077)
+        execute(names, emit, preview=preview)
+        return 0
+    except ValueError as error:
+        emit({'type': 'error', 'message': str(error)})
+    except ImportError:
+        emit({'type': 'error', 'message': 'Не установлены модули Python для DNF 4 и RPM.'})
+    except Exception:
+        emit({'type': 'error', 'message': 'Операция не завершена: проверьте блокировку менеджера пакетов, зависимости и журнал DNF. Часть изменений могла быть выполнена.'})
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DNO.Remove_programms
+Name[ru]=DNO.Remove_programms
+GenericName=Установка и удаление программ
+Comment=Удаление программ с проверкой системных зависимостей
+Exec=mos-app-remover-gui
+Icon=system-software-install
+Terminal=false
+Categories=System;Settings;
+Keywords=программы;удаление;пакеты;
+StartupNotify=false

@@ -1,0 +1,545 @@
+#!/usr/bin/python3 -I
+"""DNO.Remove_programms — непривилегированный интерфейс."""
+import configparser
+from datetime import datetime
+import fnmatch
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+from PyQt5.QtCore import QCollator, QLocale, QProcess, QSize, QThread, pyqtSignal, Qt
+from PyQt5.QtGui import QIcon
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel,
+                            QLineEdit, QMainWindow, QDialog, QProgressBar,
+                            QPushButton, QListWidget, QListWidgetItem, QAbstractItemView, QVBoxLayout, QWidget)
+
+BLOCKED = ('glibc*', 'mos-desktop*', 'rosa-desktop*', 'systemd*', 'rpm*',
+           'dnf*', 'libdnf*', 'epm*', 'bash*', 'python3*', 'kernel*', 'polkit*',
+           'filesystem', 'basesystem', 'setup', 'coreutils*', 'util-linux*',
+           'dracut*', 'grub*', 'shim*', 'pam*', 'libpam*', 'sudo',
+           'dbus*', 'NetworkManager*', 'networkmanager*', 'plasma*',
+           'sddm*', 'lightdm*', 'gdm*', 'xorg*', 'wayland*', 'libqt5*',
+           'dno-remove-programms')
+BLOCK_MESSAGE = 'Ошибка: Удаление этого системного компонента заблокировано для безопасности системы.'
+LOCAL = Path.home() / '.local/share/applications'
+
+
+def protected(name):
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in BLOCKED)
+
+
+def removable(name, package, path):
+    if package:
+        return not protected(package)
+    try:
+        path.relative_to(LOCAL)
+        return True
+    except (AttributeError, ValueError):
+        return False
+
+
+def rpm_query(args):
+    try:
+        result = subprocess.run(['/usr/bin/rpm'] + args, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=60, check=False)
+    except FileNotFoundError as exc:
+        raise RuntimeError('Команда /usr/bin/rpm не найдена.') from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('RPM не ответил за 60 секунд. Проверьте состояние базы пакетов.') from exc
+    if result.returncode not in (0, 1):
+        detail = result.stderr.decode('utf-8', 'replace').strip().splitlines()
+        raise RuntimeError('RPM завершился с ошибкой {}: {}'.format(
+            result.returncode, detail[-1] if detail else 'причина не указана'))
+    return result.returncode, result.stdout.decode('utf-8', 'replace')
+
+
+def remove_local(path):
+    relative = path.relative_to(LOCAL)
+    if '..' in relative.parts or not relative.parts:
+        raise ValueError('Недопустимый путь ярлыка.')
+    fd = os.open(str(LOCAL), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in relative.parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.stat(relative.name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError('Можно удалить только собственный обычный файл ярлыка.')
+        os.unlink(relative.name, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def package_metadata():
+    code, output = rpm_query(['-qa', '--qf', '%{NAME}\t%{SIZE}\t%{INSTALLTIME}\n'])
+    if code:
+        raise RuntimeError('Не удалось прочитать сведения о пакетах.')
+    result = {}
+    for line in output.splitlines():
+        parts = line.split('\t')
+        if len(parts) != 3:
+            continue
+        name, size, installed = parts
+        if not name:
+            continue
+        size = int(size) if size.isdecimal() else None
+        installed = int(installed) if installed.isdecimal() else None
+        old_size, old_time = result.get(name, (None, None))
+        total_size = (old_size or 0) + size if size is not None else old_size
+        latest_time = max(old_time or 0, installed) if installed is not None else old_time
+        result[name] = (total_size, latest_time)
+    if not result:
+        raise RuntimeError('RPM не вернул ни одного корректного пакета.')
+    return result
+
+
+def discover(system):
+    metadata = package_metadata()
+    if system:
+        return [(n, 'package-x-generic', n, None, *values) for n, values in metadata.items()]
+    entries = {}
+    for folder in (Path('/usr/share/applications'), LOCAL):
+        if folder.is_dir():
+            for path in sorted(folder.rglob('*.desktop')):
+                entries[str(path.relative_to(folder)).replace('/', '-')] = path
+    apps = []
+    for path in entries.values():
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.optionxform = str
+        try:
+            parser.read(path, encoding='utf-8')
+            entry = parser['Desktop Entry']
+            if entry.get('Type') != 'Application' or any(
+                    entry.get(k, '').lower() == 'true' for k in ('NoDisplay', 'Hidden')):
+                continue
+            name = entry.get('Name[ru_RU]', entry.get('Name[ru]', entry.get('Name', path.stem)))
+            code, owner = rpm_query(['-qf', '--qf', '%{NAME}\n', '--', str(path)])
+            owners = set(owner.splitlines()) if code == 0 else set()
+            package = next(iter(owners)) if len(owners) == 1 else None
+            apps.append((name, entry.get('Icon', 'application-x-executable'), package, path,
+                         *metadata.get(package, (None, None))))
+        except (OSError, UnicodeError, ValueError, configparser.Error, KeyError, RuntimeError):
+            continue
+    return sorted(apps, key=lambda item: item[0].casefold())
+
+
+class Loader(QThread):
+    loaded = pyqtSignal(list)
+    failed = pyqtSignal(str)
+
+    def __init__(self, system, parent):
+        super().__init__(parent)
+        self.system = system
+
+    def run(self):
+        try:
+            self.loaded.emit(discover(self.system))
+        except Exception as exc:
+            self.failed.emit('Не удалось получить список программ: {}'.format(exc))
+
+
+HELPER = '/usr/libexec/mos-app-remover-backend'
+
+
+def display_name(name):
+    # Метаданные ярлыка попадают в системное окно. Показываем одну строку,
+    # исключаем разметку и управляющие символы, включая изменение направления текста.
+    name = ''.join(c if c.isprintable() and c not in '<>&' else ' ' for c in name)
+    return ' '.join(name.split())[:120] or 'Программа'
+
+
+def same_plan(reviewed, current):
+    return all(reviewed[key] == current[key] for key in
+               ('targets', 'packages', 'primary', 'dependencies'))
+
+
+def format_size(size):
+    for unit in ('Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ'):
+        if size < 1024 or unit == 'ТиБ':
+            return ('{:g} {}'.format(round(size, 1), unit)).replace('.', ',')
+        size /= 1024
+
+
+class AppRow(QListWidgetItem):
+    def __lt__(self, other):
+        return self.order_key < other.order_key
+
+    def set_order(self, mode):
+        if mode == 0:
+            self.order_key = self.name_key
+            self.setText(self.name)
+            return
+        value = self.size if mode == 1 else self.installed
+        self.order_key = (value is None, -(value or 0), self.name_key)
+        if value is None:
+            detail = 'Нет данных RPM'
+        elif mode == 1:
+            detail = format_size(value)
+        else:
+            detail = datetime.fromtimestamp(value).strftime('%d.%m.%Y %H:%M')
+        self.setText('{}    ·    {}'.format(self.name, detail))
+
+
+class Review(QDialog):
+    def __init__(self, parent, targets, plan):
+        super().__init__(parent)
+        self.locked = False
+        self.setModal(True)
+        self.setWindowTitle('Удаление программы')
+        self.setMinimumWidth(490)
+        layout = QVBoxLayout(self)
+        self.title = QLabel('Выбрано программ: {}'.format(len(targets)))
+        self.title.setTextFormat(Qt.PlainText)
+        self.title.setWordWrap(True)
+        font = self.title.font()
+        font.setBold(True)
+        font.setPointSize(font.pointSize() + 2)
+        self.title.setFont(font)
+        layout.addWidget(self.title)
+        selected = QListWidget()
+        selected.setSelectionMode(QAbstractItemView.NoSelection)
+        selected.addItems(['{}{}'.format(name, ' ({})'.format(package) if package else
+                                     ' — личный ярлык') for name, package, _ in targets])
+        selected.setMaximumHeight(130)
+        layout.addWidget(selected)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setTextFormat(Qt.PlainText)
+        if plan is None:
+            self.hint.setText('Будут удалены только выбранные личные ярлыки. Папки программ останутся на диске.')
+        else:
+            layout.addWidget(QLabel('Пакеты выбранных программ и зависимости:'))
+            primary = set(plan['primary'])
+            others = [p for p in plan['packages'] if p not in primary]
+            layout.addWidget(QLabel('К удалению: {}. Связанных пакетов: {}.'.format(len(plan['packages']), len(others))))
+            self.packages = QListWidget()
+            self.packages.setSelectionMode(QAbstractItemView.NoSelection)
+            self.packages.addItems(plan['primary'] + others)
+            self.packages.setMinimumHeight(100)
+            layout.addWidget(self.packages)
+            self.hint.setText('Для удаления RPM-пакетов потребуется пароль администратора.')
+        layout.addWidget(self.hint)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.cancel = QPushButton('Отмена')
+        self.cancel.clicked.connect(self.reject)
+        self.cancel.setDefault(True)
+        buttons.addWidget(self.cancel)
+        self.submit = QPushButton('Удалить ярлыки' if plan is None else 'Перейти к удалению')
+        self.submit.setAutoDefault(False)
+        buttons.addWidget(self.submit)
+        layout.addLayout(buttons)
+        self.cancel.setFocus()
+
+    def reject(self):
+        if not self.locked:
+            super().reject()
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('DNO.Remove_programms')
+        self.resize(740, 560)
+        self.process = self.review = self.target = None
+        self.loading = False
+        body = QWidget()
+        self.setCentralWidget(body)
+        layout = QVBoxLayout(body)
+        heading = QLabel('DNO.Remove_programms')
+        font = heading.font()
+        font.setPointSize(font.pointSize() + 5)
+        font.setBold(True)
+        heading.setFont(font)
+        layout.addWidget(heading)
+        layout.addWidget(QLabel('Установка и удаление программ'))
+        tools = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Поиск программ...')
+        self.search.textChanged.connect(self.filter_list)
+        tools.addWidget(self.search, 1)
+        tools.addWidget(QLabel('Сортировка:'))
+        self.sort = QComboBox()
+        self.sort.setAccessibleName('Сортировка программ')
+        self.sort.addItems(['По имени', 'По размеру', 'По дате установки'])
+        tools.addWidget(self.sort)
+        layout.addLayout(tools)
+        self.apps = QListWidget()
+        self.apps.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.apps.setIconSize(QSize(32, 32))
+        self.apps.setAlternatingRowColors(True)
+        self.apps.itemSelectionChanged.connect(self.selection_changed)
+        self.apps.itemChanged.connect(self.selection_changed)
+        self.sort.currentIndexChanged.connect(self.sort_rows)
+        layout.addWidget(self.apps)
+        self.system = QCheckBox('Показывать системные компоненты')
+        self.system.toggled.connect(self.reload)
+        layout.addWidget(self.system)
+        actions = QHBoxLayout()
+        self.selected = QLabel()
+        self.selected.setWordWrap(True)
+        self.selected.setTextFormat(Qt.PlainText)
+        actions.addWidget(self.selected, 1)
+        self.remove_button = QPushButton('Удалить…')
+        self.remove_button.setEnabled(False)
+        self.remove_button.clicked.connect(self.begin)
+        actions.addWidget(self.remove_button)
+        layout.addLayout(actions)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.hide()
+        layout.addWidget(self.progress)
+        self.reload()
+
+    def reload(self, checked=False, message=''):
+        self.loading = True
+        self.apps.clear()
+        self.refresh_controls()
+        self.status.setText('Загрузка списка программ...')
+        loader = Loader(self.system.isChecked(), self)
+        self.loader = loader
+        loader.loaded.connect(lambda rows: self.populate(rows, message))
+        loader.failed.connect(self.status.setText)
+        loader.finished.connect(self.loaded)
+        loader.finished.connect(loader.deleteLater)
+        loader.start()
+
+    def loaded(self):
+        self.loading = False
+        self.refresh_controls()
+
+    def populate(self, rows, message):
+        collator = QCollator(QLocale(QLocale.Russian, QLocale.Russia))
+        collator.setCaseSensitivity(Qt.CaseInsensitive)
+        collator.setNumericMode(True)
+        for name, icon, pkg, path, size, installed in rows:
+            name = display_name(name)
+            image = QIcon(icon) if os.path.isabs(icon) else QIcon.fromTheme(icon)
+            row = AppRow(image, name)
+            if removable(name, pkg, path):
+                row.setFlags(row.flags() | Qt.ItemIsUserCheckable)
+                row.setCheckState(Qt.Unchecked)
+            else:
+                row.setFlags(row.flags() & ~Qt.ItemIsUserCheckable)
+                row.setToolTip(BLOCK_MESSAGE if pkg else 'Ярлык не принадлежит RPM и находится вне личной папки.')
+            row.name, row.size, row.installed = name, size, installed
+            row.name_key = (collator.sortKey(name), pkg or '', str(path or ''))
+            row.setData(Qt.UserRole, (name, pkg, path))
+            self.apps.addItem(row)
+        self.sort_rows()
+        self.filter_list()
+        self.status.setText(message or 'Найдено: {}'.format(len(rows)))
+
+    def sort_rows(self):
+        for i in range(self.apps.count()):
+            self.apps.item(i).set_order(self.sort.currentIndex())
+        self.apps.sortItems(Qt.AscendingOrder)
+        if self.selection():
+            self.apps.scrollToItem(self.apps.selectedItems()[0])
+
+    def filter_list(self):
+        query = self.search.text().casefold()
+        for i in range(self.apps.count()):
+            row = self.apps.item(i)
+            hidden = query not in row.name.casefold()
+            if hidden and row.isSelected():
+                row.setSelected(False)
+            row.setHidden(hidden)
+        self.selection_changed()
+
+    def selection(self):
+        rows = self.apps.selectedItems()
+        if rows and not rows[0].isHidden():
+            return rows[0].data(Qt.UserRole)
+        return None
+
+    def targets(self):
+        checked = [self.apps.item(i).data(Qt.UserRole)
+                   for i in range(self.apps.count())
+                   if self.apps.item(i).flags() & Qt.ItemIsUserCheckable
+                   and self.apps.item(i).checkState() == Qt.Checked]
+        return checked if checked else ([self.selection()] if self.selection() else [])
+
+    def selection_changed(self):
+        targets = self.targets()
+        blocked = any(not removable(name, package, path) for name, package, path in targets)
+        checked = any(self.apps.item(i).flags() & Qt.ItemIsUserCheckable and
+                      self.apps.item(i).checkState() == Qt.Checked for i in range(self.apps.count()))
+        if checked:
+            label = 'Отмечено галочками: {}'.format(len(targets))
+        elif targets:
+            label = 'Выбрано: {}'.format(targets[0][0])
+        else:
+            label = 'Выберите программу или отметьте несколько галочками.'
+        self.selected.setText(label + (' · Удаление недоступно' if blocked else ''))
+        self.remove_button.setText('Удалить выбранные ({})…'.format(len(targets)) if checked else 'Удалить…')
+        self.remove_button.setEnabled(bool(targets and not blocked and not self.loading and not self.target))
+        self.remove_button.setToolTip('Выбранную программу нельзя удалить.' if blocked else '')
+
+    def refresh_controls(self):
+        ready = not self.loading and self.target is None
+        self.apps.setEnabled(ready)
+        self.search.setEnabled(ready)
+        self.sort.setEnabled(ready)
+        self.system.setEnabled(ready)
+        self.selection_changed()
+
+    def begin(self):
+        items = self.targets()
+        if self.target or self.loading or not items or any(
+                not removable(name, package, path) for name, package, path in items):
+            return
+        self.target = items
+        self.refresh_controls()
+        if any(package for _, package, _ in items):
+            self.status.setText('Расчёт общего списка удаления для {} программ…'.format(len(items)))
+            self.start_process('preview')
+        else:
+            self.show_review(None)
+
+    def show_review(self, plan):
+        self.plan = plan
+        self.review = Review(self, self.target, plan)
+        self.review.rejected.connect(lambda: self.finish('Удаление отменено.'))
+        self.review.submit.clicked.connect(self.approve)
+        self.review.show()
+
+    def approve(self):
+        if self.review.locked:
+            return
+        self.review.locked = True
+        packages = [package for _, package, _ in self.target if package]
+        if not packages:
+            self.remove_shortcuts()
+            return
+        self.review.cancel.setEnabled(False)
+        self.review.submit.setEnabled(False)
+        self.review.hint.setText('Ожидание авторизации для {} RPM-пакетов.'.format(len(set(packages))))
+        self.start_process('apply')
+
+    def remove_shortcuts(self):
+        shortcuts = [path for _, package, path in self.target if package is None]
+        prefix = 'RPM-пакеты удалены. ' if any(package for _, package, _ in self.target) else ''
+        removed = 0
+        for path in shortcuts:
+            try:
+                remove_local(path)
+                removed += 1
+            except (OSError, ValueError):
+                self.finish(prefix + 'Удалено ярлыков: {} из {}. Остальные не удалось удалить.'.format(
+                    removed, len(shortcuts)), True)
+                return
+        self.finish(prefix + 'Удалено личных ярлыков: {}. Папки программ остались на диске.'.format(removed), True)
+
+    def start_process(self, phase):
+        self.phase = phase
+        self.buffer = b''
+        self.received = None
+        self.failure = ''
+        self.approved_plan = False
+        self.progress.show()
+        process = self.process = QProcess(self)
+        process.readyReadStandardOutput.connect(self.read_output)
+        process.readyReadStandardError.connect(process.readAllStandardError)
+        process.finished.connect(self.process_finished)
+        process.errorOccurred.connect(self.process_error)
+        packages = sorted({package for _, package, _ in self.target if package})
+        names = ','.join(packages)
+        batch = len(packages) > 1
+        if phase == 'preview':
+            process.start(HELPER, ['--preview'] + (['--batch'] if batch else []) + [names])
+        else:
+            label = ', '.join(display_name(name) for name, package, _ in self.target if package)[:120]
+            process.start('/usr/bin/pkexec', ['--disable-internal-agent', HELPER] +
+                          (['--batch'] if batch else []) + [names, '«{}»'.format(label)])
+
+    def read_output(self):
+        self.buffer += bytes(self.process.readAllStandardOutput())
+        while b'\n' in self.buffer:
+            line, self.buffer = self.buffer.split(b'\n', 1)
+            try:
+                event = json.loads(line)
+                kind = event['type']
+                if kind == 'plan':
+                    if self.phase == 'apply':
+                        self.approved_plan = not self.failure and same_plan(self.plan, event)
+                        if not self.approved_plan:
+                            self.failure = 'Список пакетов изменился. Проверьте его заново. Удаление отменено.'
+                        self.process.write(b'CONFIRM\n' if self.approved_plan else b'CANCEL\n')
+                    self.received = event
+                elif kind == 'error':
+                    self.failure = event['message']
+                elif kind in ('running', 'done', 'cancelled'):
+                    self.received = event
+                    if self.review:
+                        self.review.hint.setText(event['message'])
+                else:
+                    raise ValueError('protocol')
+            except (KeyError, TypeError, ValueError):
+                self.failure = 'Не удалось прочитать список удаления.'
+                self.process.closeWriteChannel()
+
+    def process_error(self, error):
+        if error == QProcess.FailedToStart:
+            self.failure = 'Не удалось запустить помощник удаления.'
+            self.process_finished(1, QProcess.CrashExit)
+
+    def process_finished(self, code, status):
+        if self.process is None:
+            return
+        self.read_output()
+        self.process.deleteLater()
+        self.process = None
+        self.progress.hide()
+        if self.failure:
+            self.finish(self.failure)
+        elif code or status != QProcess.NormalExit or self.received is None:
+            self.finish('Авторизация отменена или не разрешена.' if self.phase == 'apply' and code in (126, 127)
+                        else 'Операция не завершена. Проверьте состояние менеджера пакетов.')
+        elif self.phase == 'preview' and self.received['type'] == 'plan':
+            self.status.setText('')
+            self.show_review(self.received)
+        elif self.phase == 'apply' and self.approved_plan and self.received['type'] == 'done':
+            if any(package is None for _, package, _ in self.target):
+                self.remove_shortcuts()
+            else:
+                self.finish('Удаление выбранных программ завершено.', True)
+        else:
+            self.finish('Удаление отменено.')
+
+    def finish(self, message, reload_list=False):
+        if self.review:
+            self.review.hide()
+            self.review.deleteLater()
+            self.review = None
+        self.target = None
+        self.status.setText(message)
+        if reload_list:
+            self.reload(message=message)
+        else:
+            self.refresh_controls()
+
+    def closeEvent(self, event):
+        if self.process or self.loading or self.review:
+            event.ignore()
+        else:
+            event.accept()
+
+
+if __name__ == '__main__':
+    app = QApplication(sys.argv)
+    app.setApplicationName('DNO.Remove_programms')
+    if os.geteuid() == 0:
+        print('Запускайте графический интерфейс от обычного пользователя.')
+        sys.exit(1)
+    window = Window()
+    window.show()
+    sys.exit(app.exec_())

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Разработчики DNO.Remove_programms</vendor>
+  <action id="ru.mos.app-remover.remove">
+    <description>Удаление программ</description>
+    <description xml:lang="ru">Удаление программ</description>
+    <message>Для удаления программы требуются права администратора. Проверьте пакет и название программы в конце команды:
+$(command_line)</message>
+    <message xml:lang="ru">Для удаления программы требуются права администратора. Проверьте пакет и название программы в конце команды:
+$(command_line)</message>
+    <icon_name>system-software-install</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/mos-app-remover-backend</annotate>
+  </action>
+</policyconfig>
